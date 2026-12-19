@@ -1,0 +1,16 @@
+# Секрети — НІКОЛИ не комітити ключі! / Secrets — NEVER commit keys!
+.env
+
+# Віртуальне оточення і кеш / virtual env and cache
+.venv/
+__pycache__/
+*.pyc
+
+# Локальні дані бота (записи клієнтів) / local bot data (client bookings)
+leads.json
+*.db
+*.sqlite
+
+# Системне / system
+.DS_Store
+.vscode/
