@@ -72,7 +72,13 @@ load_dotenv()  # RU: подгружаем ключи из .env / EN: load keys f
 PROVIDER = "gemini"
 
 OLLAMA_MODEL = "qwen2.5"          # RU: локальная модель (ollama pull qwen2.5) / EN: local model
-GEMINI_MODEL = "gemini-flash-latest"  # RU: облачная модель / EN: cloud model
+# RU: облачная модель. "lite" — быстрая (доли секунды) и реже перегружена; полная
+#     "gemini-flash-latest" умнее, но бывает перегружена (ошибка 503) и отвечает минутами.
+# EN: cloud model. "lite" is fast (a fraction of a second) and less often overloaded; the full
+#     "gemini-flash-latest" is smarter but gets overloaded (error 503) and can take minutes.
+GEMINI_MODEL = "gemini-flash-lite-latest"
+# RU: сколько секунд ждать ответа модели, прежде чем сдаться / EN: seconds to wait for the model
+GEMINI_TIMEOUT = 30
 USE_JUDGE = False                  # RU: включить проверку судьёй (медленнее) / EN: enable judge check (slower)
 
 # RU: база знаний (RAG): факты из файла рядом со скриптом
@@ -104,12 +110,19 @@ def call_model(messages: list[dict]) -> str:
         key = os.getenv("GOOGLE_API_KEY")
         if not key or "..." in key:
             return "⚠️ Нет GOOGLE_API_KEY в .env (нужен для PROVIDER='gemini' / деплоя)."
+        # RU: timeout — не ждать вечно; max_retries — пара повторов, если Google перегружен (503)
+        # EN: timeout — don't wait forever; max_retries — a couple of retries if Google is overloaded (503)
         client = OpenAI(
             api_key=key,
             base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+            timeout=GEMINI_TIMEOUT,
+            max_retries=2,
         )
         return client.chat.completions.create(model=GEMINI_MODEL, messages=messages).choices[0].message.content
     except Exception as e:
+        # RU: пишем ошибку в лог хостинга (Render → Logs), чтобы было видно причину
+        # EN: write the error to the host's log (Render → Logs) so the cause is visible
+        print(f"[model error] {type(e).__name__}: {e}", flush=True)
         return f"⚠️ Модель не отвечает (PROVIDER={PROVIDER}): {e}"
 
 
@@ -261,7 +274,8 @@ def chat(message, history):
     system = (
         "Ты — вежливый администратор барбершопа «Бритва». "
         "ВАЖНОЕ ПРАВИЛО: всегда отвечай СТРОГО на языке последнего сообщения клиента. "
-        "Английский вопрос — английский ответ. Русский вопрос — русский ответ. "
+        "Украинский вопрос — украинский ответ. Английский вопрос — английский ответ. "
+        "Русский вопрос — русский ответ. Отвечай на любом языке клиента, никогда не отказывай из-за языка. "
         "Отвечай ТОЛЬКО по фактам ниже; если факта нет — честно скажи. "
         "Будь краток и дружелюбен.\n\nФАКТЫ:\n" + KNOWLEDGE
     )
