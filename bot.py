@@ -219,6 +219,11 @@ def _save_lead_to_db(name: str, service: str) -> int:
         conn.close()
 
 
+# RU: метка успешной записи в ответе бота — по ней видно, что в этом разговоре клиент уже записан
+# EN: the successful-booking mark in the bot's reply — shows the client is already booked in this conversation
+BOOKED_MARK = "✅ Готово! Записал:"
+
+
 def record_lead(name: str, service: str) -> str:
     # RU: есть база (на хостинге) — пишем в неё; иначе — в файл (локально)
     # EN: a DB is present (on the host) — write to it; otherwise — to a file (locally)
@@ -233,13 +238,16 @@ def record_lead(name: str, service: str) -> str:
     return "ok"
 
 
-# RU: STRUCTURED OUTPUT — достаём имя+услугу строгим JSON
-# EN: STRUCTURED OUTPUT — pull name+service as strict JSON
+# RU: STRUCTURED OUTPUT — достаём имя+услугу строгим JSON.
+#     Смотрим ВСЕ сообщения клиента: имя он часто называет не в том же сообщении, что и услугу.
+# EN: STRUCTURED OUTPUT — pull name+service as strict JSON.
+#     We look at ALL the client's messages: the name often comes in a different message than the service.
 def extract_booking(text: str) -> dict:
     raw = ask(
-        'Извлеки из сообщения имя клиента и услугу. Верни СТРОГО JSON вида '
-        '{"name": "...", "service": "..."}. Если чего-то нет — поставь null. '
-        f"Только JSON.\n\nСообщение: {text}"
+        'Извлеки из сообщений клиента его имя и услугу, на которую он записывается. Верни СТРОГО JSON вида '
+        '{"name": "...", "service": "..."}. Бери только то, что сказал сам клиент; '
+        'если чего-то нет — поставь null. '
+        f"Только JSON.\n\nСообщения клиента:\n{text}"
     )
     start, end = raw.find("{"), raw.rfind("}")
     try:
@@ -279,22 +287,49 @@ def chat(message, history):
         "Отвечай ТОЛЬКО по фактам ниже; если факта нет — честно скажи. "
         "Будь краток и дружелюбен.\n\nФАКТЫ:\n" + KNOWLEDGE
     )
-    if category == "запись":
-        system += "\n\nКлиент хочет записаться. Если не хватает имени или услуги — вежливо уточни."
-
     # RU: 3) Memory — история разговора (нормализуем формат Gradio 6 в простые строки)
     # EN: 3) Memory — the conversation history (normalize Gradio 6 format to plain strings)
     normalized_history = [{"role": m["role"], "content": to_plain_text(m["content"])} for m in history]
+
+    # RU: 4) Tool Calling — СОХРАНЯЕМ клиента, как только за весь разговор набрались имя и услуга.
+    #     Записываемся, если клиент просит записать сейчас ИЛИ просил раньше в этом разговоре
+    #     (имя часто приходит отдельным сообщением). Уже записали в этом разговоре — второй раз не пишем.
+    #     Сохраняем ДО ответа модели, чтобы она знала, что запись уже сделана.
+    # EN: 4) Tool Calling — SAVE the client as soon as the whole conversation has a name and a service.
+    #     We book if the client asks now OR asked earlier in this conversation (the name often
+    #     comes in a separate message). Already booked in this conversation — don't write again.
+    #     We save BEFORE the model answers, so it knows the booking is done.
+    user_texts = [m["content"] for m in normalized_history if m["role"] == "user"] + [message]
+    wants_booking = category == "запись" or any(
+        w in t.lower() for t in user_texts for w in ("запис", "book", "appointment")
+    )
+    already_booked = any(
+        m["role"] == "assistant" and BOOKED_MARK in m["content"] for m in normalized_history
+    )
+    booked_line = ""
+    if wants_booking and not already_booked:
+        data = extract_booking("\n".join(user_texts))
+        if data.get("name") and data.get("service"):
+            try:
+                record_lead(data["name"], data["service"])
+                booked_line = f"{BOOKED_MARK} {data['name']} — {data['service']}."
+                system += (f"\n\nЗапись клиента УЖЕ СОХРАНЕНА: {data['name']} — {data['service']}. "
+                           "Коротко подтверди это клиенту и больше не спрашивай имя и услугу.")
+            except Exception as e:
+                # RU: база недоступна — пишем причину в лог и честно говорим клиенту
+                # EN: the DB is unavailable — log the cause and tell the client honestly
+                print(f"[booking error] {type(e).__name__}: {e}", flush=True)
+                system += ("\n\nЗапись НЕ удалось сохранить из-за технического сбоя. "
+                           "Извинись и предложи записаться по телефону или повторить позже.")
+        else:
+            system += "\n\nКлиент хочет записаться. Если не хватает имени или услуги — вежливо уточни."
+    elif already_booked:
+        system += "\n\nКлиент уже записан в этом разговоре — повторно не записывай и не переспрашивай данные."
+
     messages = [{"role": "system", "content": system}] + normalized_history + [{"role": "user", "content": message}]
     answer = call_model(messages)
-
-    # RU: 4) Tool Calling — если запись и есть имя+услуга, СОХРАНЯЕМ клиента в файл
-    # EN: 4) Tool Calling — if it's a booking with name+service, SAVE the client to the file
-    if category == "запись":
-        data = extract_booking(message)
-        if data.get("name") and data.get("service"):
-            record_lead(data["name"], data["service"])
-            answer += f"\n\n✅ Готово! Записал: {data['name']} — {data['service']}."
+    if booked_line:
+        answer += "\n\n" + booked_line
 
     # RU: 5) Judge (опц.) — при провале переписываем ответ
     # EN: 5) Judge (opt.) — rewrite the answer if it fails
