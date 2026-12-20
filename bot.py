@@ -313,8 +313,13 @@ def chat(message, history):
             try:
                 record_lead(data["name"], data["service"])
                 booked_line = f"{BOOKED_MARK} {data['name']} — {data['service']}."
-                system += (f"\n\nЗапись клиента УЖЕ СОХРАНЕНА: {data['name']} — {data['service']}. "
-                           "Коротко подтверди это клиенту и больше не спрашивай имя и услугу.")
+                # RU: формулируем как задание, а не как готовую фразу — иначе слабая модель
+                #     копирует её клиенту дословно (и по-русски)
+                # EN: phrase it as a task, not a ready sentence — otherwise a weak model
+                #     copies it to the client verbatim (and in Russian)
+                system += (f"\n\nСЛУЖЕБНО (не цитируй): клиент {data['name']} успешно записан на услугу "
+                           f"«{data['service']}». Своими словами, на языке клиента, коротко и тепло "
+                           "поблагодари и подтверди запись. Имя и услугу больше не спрашивай.")
             except Exception as e:
                 # RU: база недоступна — пишем причину в лог и честно говорим клиенту
                 # EN: the DB is unavailable — log the cause and tell the client honestly
@@ -328,8 +333,13 @@ def chat(message, history):
 
     messages = [{"role": "system", "content": system}] + normalized_history + [{"role": "user", "content": message}]
     answer = call_model(messages)
+    # RU: страховка — если модель всё же скопировала служебную пометку, убираем эти строки
+    # EN: a safety net — if the model still copied the internal note, drop those lines
+    answer = "\n".join(
+        line for line in answer.splitlines() if "СЛУЖЕБНО" not in line and "СОХРАНЕН" not in line
+    ).strip()
     if booked_line:
-        answer += "\n\n" + booked_line
+        answer = (answer + "\n\n" + booked_line).strip()
 
     # RU: 5) Judge (опц.) — при провале переписываем ответ
     # EN: 5) Judge (opt.) — rewrite the answer if it fails
