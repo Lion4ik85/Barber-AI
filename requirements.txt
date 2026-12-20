@@ -3,4 +3,5 @@ python-dotenv>=1.0     # читає ключі з .env / reads keys from .env
 openai>=1.40           # клієнт для Gemini (OpenAI-сумісний) / client for Gemini (OpenAI-compatible)
 ollama>=0.3            # локальна модель на комп'ютері / local model on your computer
 gradio>=6.0            # чат у браузері / chat in the browser
-psycopg2-binary>=2.9   # Postgres — «довга пам'ять» на хостингу, якщо задано DATABASE_URL
+tzdata>=2024.1         # часові пояси для zoneinfo (у slim-образі їх може не бути) / time zones for zoneinfo
+psycopg2-binary>=2.9  # Postgres — «довга пам'ять» на хостингу, якщо задано DATABASE_URL

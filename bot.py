@@ -44,6 +44,8 @@ import os
 import sys
 import json
 import datetime
+import threading
+from zoneinfo import ZoneInfo
 
 # RU: предохранители
 # EN: guards
@@ -94,6 +96,23 @@ LEADS_FILE = os.path.join(os.path.dirname(__file__), "leads.json")
 # EN: the Postgres address — the host (Render/Railway) sets it automatically when a DB
 #     is attached. If present → write to the DB (survives restarts); if not → to the file above.
 DATABASE_URL = os.getenv("DATABASE_URL")
+
+# RU: РАСПИСАНИЕ — по нему бот проверяет, свободен ли мастер. Совпадает с knowledge.txt.
+#     Часовой пояс салона: сервер (Render) живёт по UTC, а «завтра в 15:00» — по местному.
+# EN: SCHEDULE — the bot checks whether a barber is free against it. Matches knowledge.txt.
+#     The shop's time zone: the server (Render) runs on UTC, but "tomorrow at 15:00" is local.
+SHOP_TZ = ZoneInfo(os.getenv("SHOP_TZ", "Europe/Kyiv"))
+MASTERS = ["Артём", "Денис", "Игорь"]
+# RU: как имя мастера может прийти от клиента (падежи, украинский, латиница) → каноническое имя
+# EN: how a barber's name may come from the client (cases, Ukrainian, Latin) → canonical name
+MASTER_STEMS = {
+    "артём": "Артём", "артем": "Артём", "artem": "Артём", "artyom": "Артём",
+    "денис": "Денис", "denis": "Денис",
+    "игор": "Игорь", "ігор": "Игорь", "igor": "Игорь",
+}
+OPEN_HOUR, CLOSE_HOUR = 10, 21     # RU: пн–сб 10:00–21:00 / EN: Mon–Sat 10:00–21:00
+SLOT = datetime.timedelta(minutes=60)  # RU: сколько длится один визит / EN: how long one visit takes
+_file_lock = threading.Lock()      # RU: два клиента одновременно не запишутся в один слот / EN: no two clients in one slot at once
 
 
 def call_model(messages: list[dict]) -> str:
@@ -169,32 +188,115 @@ def classify(message: str) -> str:
 # EN: TOOL CALLING — a real action: SAVE the client's booking.
 #     Two branches: locally — to leads.json; on a host with Postgres — to the DB.
 
-def _save_lead_to_file(name: str, service: str) -> int:
-    """
-    RU: сохранить запись в leads.json (локальная разработка). Вернуть общее число записей.
-    EN: save the booking to leads.json (local dev). Return the total number of bookings.
-    """
-    # RU: читаем прошлые записи (нет файла — пустой список)
-    # EN: read past bookings (no file — an empty list)
-    leads = []
-    if os.path.exists(LEADS_FILE):
-        try:
-            leads = json.load(open(LEADS_FILE, encoding="utf-8"))
-        except Exception:
-            leads = []
-    leads.append({
-        "name": name,
-        "service": service,
-        "time": datetime.datetime.now().isoformat(timespec="seconds"),
-    })
-    json.dump(leads, open(LEADS_FILE, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-    return len(leads)
+def now_local() -> datetime.datetime:
+    """RU: текущее время салона (без tz, как в базе) / EN: the shop's current time (naive, like in the DB)."""
+    return datetime.datetime.now(SHOP_TZ).replace(tzinfo=None, second=0, microsecond=0)
 
 
-def _save_lead_to_db(name: str, service: str) -> int:
+def normalize_master(raw) -> str | None:
     """
-    RU: сохранить запись в Postgres (на хостинге — переживёт перезапуск). Вернуть число записей.
-    EN: save the booking to Postgres (on a host — survives restarts). Return the count.
+    RU: «Артёму», «Ігоря», «Denis» → каноническое имя мастера; не узнали — None.
+    EN: 'Артёму', 'Ігоря', 'Denis' → the canonical barber name; not recognised — None.
+    """
+    s = str(raw or "").strip().lower()
+    for stem, master in MASTER_STEMS.items():
+        if stem in s:
+            return master
+    return None
+
+
+def parse_slot(date_str, time_str) -> datetime.datetime | None:
+    """RU: "2026-12-21" + "15:00" → datetime; мусор → None / EN: date + time strings → datetime; junk → None."""
+    try:
+        return datetime.datetime.strptime(f"{date_str} {time_str}".strip(), "%Y-%m-%d %H:%M")
+    except (TypeError, ValueError):
+        return None
+
+
+def slot_problem(dt: datetime.datetime) -> str | None:
+    """
+    RU: можно ли вообще записаться на это время (выходной, нерабочие часы, прошлое). None — можно.
+    EN: whether this time is bookable at all (day off, outside hours, in the past). None — it is.
+    """
+    if dt.weekday() == 6:
+        return "в воскресенье салон не работает"
+    opens = dt.replace(hour=OPEN_HOUR, minute=0)
+    closes = dt.replace(hour=CLOSE_HOUR, minute=0)
+    if dt < opens or dt + SLOT > closes:
+        return f"это нерабочее время (запись с {OPEN_HOUR}:00 до {CLOSE_HOUR - 1}:00)"
+    if dt <= now_local():
+        return "это время уже прошло"
+    return None
+
+
+def _overlaps(a: datetime.datetime, b: datetime.datetime) -> bool:
+    """RU: два визита по SLOT минут пересекаются / EN: two SLOT-long visits overlap."""
+    return abs(a - b) < SLOT
+
+
+def _decide(existing: list, master_pref: str | None, dt: datetime.datetime) -> dict:
+    """
+    RU: ГЛАВНАЯ ПРОВЕРКА. existing — записи этого дня [(мастер, время)].
+        Свободен нужный мастер (или любой, если клиенту всё равно) → {"ok": True, "master": ...};
+        занято → {"ok": False, "free": [свободное время в этот день]}.
+    EN: THE MAIN CHECK. existing — that day's bookings [(barber, time)].
+        The wanted barber (or any, if the client doesn't mind) is free → {"ok": True, "master": ...};
+        taken → {"ok": False, "free": [free times that day]}.
+    """
+    candidates = [master_pref] if master_pref else MASTERS
+
+    def free_master(t):
+        for m in candidates:
+            if not any(em == m and et and _overlaps(et, t) for em, et in existing):
+                return m
+        return None
+
+    master = free_master(dt)
+    if master:
+        return {"ok": True, "master": master}
+    # RU: подсказываем клиенту свободное время в тот же день (по часу) / EN: suggest free times that day (hourly)
+    free = []
+    t = dt.replace(hour=OPEN_HOUR, minute=0)
+    while t + SLOT <= dt.replace(hour=CLOSE_HOUR, minute=0):
+        if t > now_local() and free_master(t):
+            free.append(t.strftime("%H:%M"))
+        t += SLOT
+    return {"ok": False, "free": free}
+
+
+def _book_in_file(name, service, master_pref, dt) -> dict:
+    """
+    RU: проверить слот и записать в leads.json (локальная разработка).
+    EN: check the slot and save to leads.json (local dev).
+    """
+    with _file_lock:
+        leads = []
+        if os.path.exists(LEADS_FILE):
+            try:
+                leads = json.load(open(LEADS_FILE, encoding="utf-8"))
+            except Exception:
+                leads = []
+        existing = [(l.get("master"), parse_slot(*(l.get("appointment_at") or " ").split(" ", 1)))
+                    for l in leads]
+        decision = _decide([(m, t) for m, t in existing if t and t.date() == dt.date()], master_pref, dt)
+        if decision["ok"]:
+            leads.append({
+                "name": name,
+                "service": service,
+                "master": decision["master"],
+                "appointment_at": dt.strftime("%Y-%m-%d %H:%M"),
+                "created_at": datetime.datetime.now().isoformat(timespec="seconds"),
+            })
+            json.dump(leads, open(LEADS_FILE, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+        return decision
+
+
+def _book_in_db(name, service, master_pref, dt) -> dict:
+    """
+    RU: проверить слот и записать в Postgres. Всё в ОДНОЙ транзакции под блокировкой таблицы:
+        иначе два клиента одновременно увидят «свободно» и оба запишутся.
+    EN: check the slot and save to Postgres. All in ONE transaction under a table lock:
+        otherwise two clients at the same moment both see "free" and both get booked.
     """
     import psycopg2  # RU: клиент Postgres (из requirements.txt) / EN: Postgres client (from requirements.txt)
     conn = psycopg2.connect(DATABASE_URL)
@@ -202,19 +304,33 @@ def _save_lead_to_db(name: str, service: str) -> int:
         # RU: with conn — сам зафиксирует изменения (commit) при успехе
         # EN: with conn — auto-commits the changes on success
         with conn, conn.cursor() as cur:
-            # RU: таблица создаётся один раз, если её ещё нет
-            # EN: the table is created once, if it doesn't exist yet
+            # RU: таблица создаётся один раз; старой таблице добавляем колонки мастера и времени
+            # EN: the table is created once; an older table gets the barber and time columns
             cur.execute(
                 "CREATE TABLE IF NOT EXISTS leads ("
                 "id SERIAL PRIMARY KEY, name TEXT, service TEXT, "
                 "created_at TIMESTAMP DEFAULT NOW())"
             )
+            cur.execute("ALTER TABLE leads ADD COLUMN IF NOT EXISTS master TEXT, "
+                        "ADD COLUMN IF NOT EXISTS appointment_at TIMESTAMP")
+            # RU: второй замок на уровне базы: один мастер — одно начало визита
+            # EN: a second lock at the DB level: one barber — one visit start time
+            cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS leads_master_slot_uniq "
+                        "ON leads (master, appointment_at)")
+            # RU: пока мы проверяем и пишем, другие записи ждут своей очереди
+            # EN: while we check and write, other bookings wait their turn
+            cur.execute("LOCK TABLE leads IN SHARE ROW EXCLUSIVE MODE")
             # RU: %s — безопасная подстановка (защита от SQL-инъекций), НЕ f-строка
             # EN: %s — safe parameter substitution (SQL-injection safe), NOT an f-string
-            cur.execute("INSERT INTO leads (name, service) VALUES (%s, %s)", (name, service))
-            cur.execute("SELECT COUNT(*) FROM leads")
-            total = cur.fetchone()[0]
-        return total
+            cur.execute("SELECT master, appointment_at FROM leads WHERE appointment_at::date = %s",
+                        (dt.date(),))
+            decision = _decide(cur.fetchall(), master_pref, dt)
+            if decision["ok"]:
+                cur.execute(
+                    "INSERT INTO leads (name, service, master, appointment_at) VALUES (%s, %s, %s, %s)",
+                    (name, service, decision["master"], dt),
+                )
+        return decision
     finally:
         conn.close()
 
@@ -224,18 +340,25 @@ def _save_lead_to_db(name: str, service: str) -> int:
 BOOKED_MARK = "✅ Готово! Записал:"
 
 
-def record_lead(name: str, service: str) -> str:
+def record_lead(name: str, service: str, master_pref: str | None, dt: datetime.datetime) -> dict:
+    """
+    RU: записать клиента, ТОЛЬКО если мастер свободен. Возвращает решение _decide.
+    EN: book the client ONLY if the barber is free. Returns the _decide decision.
+    """
     # RU: есть база (на хостинге) — пишем в неё; иначе — в файл (локально)
     # EN: a DB is present (on the host) — write to it; otherwise — to a file (locally)
     if DATABASE_URL:
-        total = _save_lead_to_db(name, service)
+        decision = _book_in_db(name, service, master_pref, dt)
         where = "базу Postgres / Postgres DB"
     else:
-        total = _save_lead_to_file(name, service)
+        decision = _book_in_file(name, service, master_pref, dt)
         where = "файл leads.json / the leads.json file"
-    print(f"   📒 [CRM] Записан клиент: {name} — услуга: {service}  "
-          f"(хранилище: {where}; всего записей: {total})")
-    return "ok"
+    if decision["ok"]:
+        print(f"   📒 [CRM] Записан клиент: {name} — {service}, мастер {decision['master']}, "
+              f"{dt:%Y-%m-%d %H:%M} (хранилище: {where})")
+    else:
+        print(f"   📒 [CRM] Занято: {master_pref or 'все мастера'} на {dt:%Y-%m-%d %H:%M}")
+    return decision
 
 
 # RU: STRUCTURED OUTPUT — достаём имя+услугу строгим JSON.
@@ -243,10 +366,17 @@ def record_lead(name: str, service: str) -> str:
 # EN: STRUCTURED OUTPUT — pull name+service as strict JSON.
 #     We look at ALL the client's messages: the name often comes in a different message than the service.
 def extract_booking(text: str) -> dict:
+    # RU: модели нужна сегодняшняя дата, чтобы понять «завтра» и «в пятницу»
+    # EN: the model needs today's date to understand "tomorrow" and "on Friday"
+    today = now_local()
     raw = ask(
-        'Извлеки из сообщений клиента его имя и услугу, на которую он записывается. Верни СТРОГО JSON вида '
-        '{"name": "...", "service": "..."}. Бери только то, что сказал сам клиент; '
-        'если чего-то нет — поставь null. '
+        "Извлеки из сообщений клиента данные для записи в барбершоп. Верни СТРОГО JSON вида "
+        '{"name": "...", "service": "...", "master": "...", "date": "YYYY-MM-DD", "time": "HH:MM"}. '
+        f"Сегодня {today:%Y-%m-%d}, {['понедельник', 'вторник', 'среда', 'четверг', 'пятница', 'суббота', 'воскресенье'][today.weekday()]}, "
+        f"сейчас {today:%H:%M}. Относительные даты («завтра», «в пятницу») переведи в YYYY-MM-DD, "
+        "время — в 24-часовой формат HH:MM. master — имя мастера, если клиент его назвал; "
+        "если мастер любой или не назван — null. Если клиент менял дату, время или мастера — "
+        "бери ПОСЛЕДНИЙ вариант. Бери только то, что сказал сам клиент; если чего-то нет — поставь null. "
         f"Только JSON.\n\nСообщения клиента:\n{text}"
     )
     start, end = raw.find("{"), raw.rfind("}")
@@ -309,25 +439,52 @@ def chat(message, history):
     booked_line = ""
     if wants_booking and not already_booked:
         data = extract_booking("\n".join(user_texts))
-        if data.get("name") and data.get("service"):
+        # RU: без имени, услуги, даты и времени записывать нельзя — нечего проверять на занятость
+        # EN: no booking without a name, service, date and time — there'd be nothing to check for conflicts
+        missing = [label for key, label in (("name", "имя"), ("service", "услуга"),
+                                            ("date", "дата"), ("time", "время")) if not data.get(key)]
+        master_pref = normalize_master(data.get("master"))
+        dt = parse_slot(data.get("date"), data.get("time")) if not missing else None
+        if missing:
+            system += (f"\n\nКлиент хочет записаться. Не хватает: {', '.join(missing)}. Вежливо уточни "
+                       f"именно это. Мастера: {', '.join(MASTERS)} (можно к любому свободному). "
+                       "НЕ говори, что клиент записан, — записи ещё нет.")
+        elif data.get("master") and not master_pref:
+            system += (f"\n\nКлиент назвал мастера «{data['master']}», такого у нас нет. НЕ записывай. "
+                       f"Предложи выбрать из: {', '.join(MASTERS)} — или любого свободного.")
+        elif not dt or slot_problem(dt):
+            reason = slot_problem(dt) if dt else "не удалось понять дату и время"
+            system += (f"\n\nНа это время записать нельзя: {reason}. НЕ записывай и НЕ говори, что клиент "
+                       "записан. Объясни причину и попроси выбрать другое время "
+                       f"(пн–сб {OPEN_HOUR}:00–{CLOSE_HOUR}:00).")
+        else:
             try:
-                record_lead(data["name"], data["service"])
-                booked_line = f"{BOOKED_MARK} {data['name']} — {data['service']}."
-                # RU: формулируем как задание, а не как готовую фразу — иначе слабая модель
-                #     копирует её клиенту дословно (и по-русски)
-                # EN: phrase it as a task, not a ready sentence — otherwise a weak model
-                #     copies it to the client verbatim (and in Russian)
-                system += (f"\n\nСЛУЖЕБНО (не цитируй): клиент {data['name']} успешно записан на услугу "
-                           f"«{data['service']}». Своими словами, на языке клиента, коротко и тепло "
-                           "поблагодари и подтверди запись. Имя и услугу больше не спрашивай.")
+                decision = record_lead(data["name"], data["service"], master_pref, dt)
+                when = dt.strftime("%d.%m.%Y %H:%M")
+                if decision["ok"]:
+                    booked_line = (f"{BOOKED_MARK} {data['name']} — {data['service']}, "
+                                   f"мастер {decision['master']}, {when}.")
+                    # RU: формулируем как задание, а не как готовую фразу — иначе слабая модель
+                    #     копирует её клиенту дословно (и по-русски)
+                    # EN: phrase it as a task, not a ready sentence — otherwise a weak model
+                    #     copies it to the client verbatim (and in Russian)
+                    system += (f"\n\nСЛУЖЕБНО (не цитируй): клиент {data['name']} успешно записан на услугу "
+                               f"«{data['service']}» к мастеру {decision['master']} на {when}. Своими словами, "
+                               "на языке клиента, коротко и тепло поблагодари и подтверди запись. "
+                               "Данные больше не спрашивай.")
+                else:
+                    who = f"мастер {master_pref} занят" if master_pref else "все мастера заняты"
+                    free = ", ".join(decision["free"]) or "свободного времени в этот день нет"
+                    system += (f"\n\nСЛУЖЕБНО (не цитируй): на {when} {who}. Запись НЕ сделана — НЕ говори, "
+                               f"что клиент записан. Извинись и предложи свободное время в этот день: {free}"
+                               ", или другой день"
+                               + (", или другого мастера." if master_pref else "."))
             except Exception as e:
                 # RU: база недоступна — пишем причину в лог и честно говорим клиенту
                 # EN: the DB is unavailable — log the cause and tell the client honestly
                 print(f"[booking error] {type(e).__name__}: {e}", flush=True)
                 system += ("\n\nЗапись НЕ удалось сохранить из-за технического сбоя. "
                            "Извинись и предложи записаться по телефону или повторить позже.")
-        else:
-            system += "\n\nКлиент хочет записаться. Если не хватает имени или услуги — вежливо уточни."
     elif already_booked:
         system += "\n\nКлиент уже записан в этом разговоре — повторно не записывай и не переспрашивай данные."
 
